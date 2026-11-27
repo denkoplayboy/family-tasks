@@ -9,6 +9,8 @@ const S = {
   tasks: [],
   entries: [],
   expenses: [],
+  transfers: [],
+  settings: { overdraft: 300 },
   payouts: [],
   expFilter: 'all',
   tab: 'home',
@@ -118,14 +120,23 @@ const sumTotal = (list) => list.reduce((s, x) => s + x.totalAg, 0);
 function owedOf(id) {
   const e = unpaidOf(id);
   const r = refundsOf(id);
-  return { e, r, chores: sum(e), refund: sumApproved(r), total: sum(e) + sumApproved(r) };
+  const tIn = S.transfers.filter((t) => t.status === 'done' && t.to === id && !t.toPayoutId);
+  const tOut = S.transfers.filter((t) => t.status === 'done' && t.from === id && !t.fromPayoutId);
+  const net = tIn.reduce((s, t) => s + t.amountAg, 0) - tOut.reduce((s, t) => s + t.amountAg, 0);
+  const tr = [...tIn, ...tOut].sort((a, b) => b.createdAt.localeCompare(a.createdAt));
+  const chores = sum(e);
+  const refund = sumApproved(r);
+  return { e, r, tr, net, chores, refund, total: chores + refund + net, any: e.length + r.length + tr.length > 0 };
 }
+const signed = (ag) => (ag > 0 ? '+' : ag < 0 ? '−' : '') + money(Math.abs(ag));
+const players = () => S.members.filter((m) => m.role !== 'viewer');
 const refundsWord = (n) => `${n} ${plural(n, 'возмещение', 'возмещения', 'возмещений')}`;
 const itemsWord = (n) => `${n} ${plural(n, 'позиция', 'позиции', 'позиций')}`;
 function owedLine(o) {
   const parts = [];
   if (o.e.length) parts.push(tasksWord(o.e.length));
   if (o.r.length) parts.push(`🧾 ${money(o.refund)}`);
+  if (o.tr.length) parts.push(`⇄ ${signed(o.net)}`);
   return parts.join(' + ') || 'всё выплачено';
 }
 const parentName = () => (S.members.find((m) => m.role === 'parent') || { name: 'папе' }).name;
@@ -462,7 +473,7 @@ function viewHome(v) {
         pend.length
           ? `<button class="chip chip-btn" data-go="expenses">🧾 ${isParent() ? 'Ждут проверки' : 'На проверке'}: ${pend.length} · ${money(sumTotal(pend))}</button>`
           : ''
-      }${isViewer() ? '<span class="chip">👀 Режим наблюдателя</span>' : ''}</div>
+      }${isParent() ? '<button class="chip chip-btn" data-transfer>⇄ Перевод</button>' : ''}${isViewer() ? '<span class="chip">👀 Режим наблюдателя</span>' : ''}</div>
     </section>`;
   } else {
     const o = owedOf(S.me.id);
@@ -470,13 +481,17 @@ function viewHome(v) {
     const wk = S.entries.filter((e) => e.memberId === S.me.id && dn(e.date) >= ws);
     const st = streak(S.me.id);
     const lastPay = S.payouts.filter((p) => p.memberId === S.me.id).sort((a, b) => b.createdAt.localeCompare(a.createdAt))[0];
-    hero = `<section class="card hero">
-      <div class="eyebrow">К выплате</div>
-      <div class="hero-num num">${money(o.total)}</div>
-      <div class="hero-sub">${o.refund ? `За дела <b class="num">${money(o.chores)}</b> + возмещения <b class="num">${money(o.refund)}</b><br>` : ''}На этой неделе заработано: <b class="num">${money(
+    const parts = [`дела <b class="num">${money(o.chores)}</b>`];
+    if (o.refund) parts.push(`возмещения <b class="num">${money(o.refund)}</b>`);
+    if (o.tr.length) parts.push(`переводы <b class="num">${signed(o.net)}</b>`);
+    hero = `<section class="card hero ${o.total < 0 ? 'in-debt' : ''}">
+      <div class="eyebrow">${o.total < 0 ? 'Твой долг' : 'К выплате'}</div>
+      <div class="hero-num num">${money(Math.abs(o.total))}</div>
+      <div class="hero-sub">${parts.length > 1 ? `Из них: ${parts.join(' · ')}<br>` : ''}На этой неделе заработано: <b class="num">${money(
         sum(wk)
       )}</b> · ${tasksWord(wk.length)}</div>
       <div class="chips">
+        <button class="chip chip-btn" data-transfer>⇄ Перевод</button>
         ${pend.length ? `<button class="chip chip-btn" data-go="expenses">🧾 На проверке: ${money(sumTotal(pend))}</button>` : ''}
         ${st ? `<span class="chip">🔥 Серия: ${daysWord(st)}</span>` : `<span class="chip">Отметь дело сегодня — начнётся серия 🔥</span>`}
         ${lastPay ? `<span class="chip">Последняя выплата: ${money(lastPay.amountAg)}, ${fmtDate(lastPay.createdAt.slice(0, 10))}</span>` : ''}
@@ -485,7 +500,9 @@ function viewHome(v) {
   }
 
   v.innerHTML =
+    newsCard() +
     hero +
+    transferRequestsCard() +
     promoCard() +
     battleCard(ws) +
     (isChild() ? quickAdd() : '') +
@@ -495,6 +512,8 @@ function viewHome(v) {
 
   $$('[data-go]', v).forEach((b) => (b.onclick = () => ((S.tab = b.dataset.go), renderApp())));
   bindTaskTiles(v);
+  bindTransfers(v);
+  bindNews(v);
 }
 
 function promoCard() {
@@ -736,9 +755,7 @@ function openAddSheet(task, forMember) {
     if (task.type === 'percent') {
       f += `<label class="field"><span>Сумма чека, ₪</span><input class="input" inputmode="decimal" data-receipt placeholder="например, 245" value="${h(st.receipt)}"></label>`;
       if (isChild())
-        f += `<label class="row refund-toggle"><span class="grow"><b>Платил(а) своими деньгами</b><span class="hint">Сразу отправить ${h(
-          parentName()
-        )} запрос на возмещение чека</span></span><span class="switch"><input type="checkbox" data-refund ${st.refund ? 'checked' : ''}><span></span></span></label>`;
+        f += `<label class="row refund-toggle"><span class="grow"><b>Платил(а) своими деньгами</b><span class="hint">Сразу отправить чек на возмещение — проверит ${h(parentName())}</span></span><span class="switch"><input type="checkbox" data-refund ${st.refund ? 'checked' : ''}><span></span></span></label>`;
     }
     if (task.type === 'custom')
       f += `<label class="field"><span>Сумма бонуса, ₪</span><input class="input" inputmode="decimal" data-amount placeholder="например, 50" value="${h(st.amount)}"></label>`;
@@ -957,8 +974,10 @@ function viewHistory(v) {
     <section class="card"><div class="card-head"><h2 class="card-title">Ожидает выплаты</h2><b class="num">${money(o.total)}</b></div>
       ${feed(unpaid, { showWho: false, deletable: true })}
       ${o.r.length ? `<div class="section-label" style="margin:14px 0 6px">Одобренные возмещения</div>${expMiniList(o.r)}` : ''}
+      ${o.tr.length ? `<div class="section-label" style="margin:14px 0 6px">Переводы · ${signed(o.net)}</div>${transferList(o.tr, { me: S.me.id })}` : ''}
       ${unpaid.length ? `<div class="hint" style="margin-top:8px">Ошиблись? Невыплаченную запись можно удалить крестиком.</div>` : ''}
     </section>
+    ${transfersCard(S.transfers.filter((t) => t.from === S.me.id || t.to === S.me.id), { me: S.me.id })}
     <section class="card"><div class="card-head"><h2 class="card-title">Полученные выплаты</h2><span class="card-note">${pays.length}</span></div>
       ${
         pays.length
@@ -975,6 +994,7 @@ function viewHistory(v) {
   bindDeletes(v);
   bindPayView(v);
   bindExpenseActions(v);
+  bindTransfers(v);
 }
 
 function bindPayView(v) {
@@ -984,10 +1004,13 @@ function bindPayView(v) {
         const p = S.payouts.find((x) => x.id === b.dataset.payview);
         const list = S.entries.filter((e) => e.payoutId === p.id).sort((a, b) => b.date.localeCompare(a.date));
         const refunds = S.expenses.filter((x) => x.payoutId === p.id);
+        const trs = S.transfers.filter((t) => t.fromPayoutId === p.id || t.toPayoutId === p.id);
         openSheet(
           `<h2>Выплата ${money(p.amountAg)}</h2><p class="lead">${h(member(p.memberId).name)} · ${fmtDate(p.createdAt.slice(0, 10), { rel: false })} · ${payoutWhat(p)}</p>${
             list.length ? feed(list, { showWho: false }) : ''
-          }${refunds.length ? `<div class="section-label" style="margin:14px 0 6px">Возмещения расходов</div>${expMiniList(refunds)}` : ''}`,
+          }${refunds.length ? `<div class="section-label" style="margin:14px 0 6px">Возмещения расходов</div>${expMiniList(refunds)}` : ''}${
+            trs.length ? `<div class="section-label" style="margin:14px 0 6px">Переводы</div>${transferList(trs, { me: p.memberId, readonly: true })}` : ''
+          }`,
           (sh) => bindExpenseActions(sh)
         );
       })
@@ -1001,23 +1024,24 @@ function viewPay(v) {
       const o = owedOf(k.id);
       const u = o.e.sort((a, b) => b.date.localeCompare(a.date));
       const total = o.total;
-      const any = u.length || o.r.length;
-      const since = [...u.map((e) => e.date), ...o.r.map((x) => x.date)].sort()[0];
+      const any = o.any;
+      const since = [...u.map((e) => e.date), ...o.r.map((x) => x.date), ...o.tr.map((t) => t.createdAt.slice(0, 10))].sort()[0];
       const open = S.openDetails[k.id];
       return `<section class="card c-${h(k.id)}">
-        <div class="pay-head">${avatar(k, 'lg')}<div class="grow"><div class="eyebrow">${h(k.name)} · к выплате</div>
-          <div class="pay-sum num">${money(total)}</div>
+        <div class="pay-head">${avatar(k, 'lg')}<div class="grow"><div class="eyebrow">${h(k.name)} · ${total < 0 ? 'долг' : 'к выплате'}</div>
+          <div class="pay-sum num ${total < 0 ? 'neg' : ''}">${money(Math.abs(total))}</div>
           <div class="hint">${any ? `${owedLine(o)} · с ${fmtDate(since)}` : 'Всё выплачено'}</div></div></div>
         <div class="pay-actions">
-          ${isParent() ? `<button class="btn primary" data-payout="${h(k.id)}" ${any ? '' : 'disabled'}>Выплачено — обнулить</button>` : ''}
+          ${isParent() ? `<button class="btn primary" data-payout="${h(k.id)}" ${any ? '' : 'disabled'}>${total < 0 ? 'Получено — обнулить' : 'Выплачено — обнулить'}</button>` : ''}
           <button class="btn" data-toggle="${h(k.id)}" ${any ? '' : 'disabled'}>${open ? 'Скрыть детали' : 'Детали'}</button>
           ${isParent() ? `<button class="btn ghost" data-addfor="${h(k.id)}">+ Дело или бонус</button>` : ''}
+          ${isParent() ? `<button class="btn ghost" data-transfer="${h(k.id)}">⇄ Перевод</button>` : ''}
         </div>
         ${
           open && any
             ? `<div class="details">${u.length ? feed(u, { showWho: false, deletable: isParent() }) : ''}${
                 o.r.length ? `<div class="section-label" style="margin:14px 0 6px">Возмещения расходов · ${money(o.refund)}</div>${expMiniList(o.r)}` : ''
-              }</div>`
+              }${o.tr.length ? `<div class="section-label" style="margin:14px 0 6px">Переводы · ${signed(o.net)}</div>${transferList(o.tr, { me: k.id })}` : ''}</div>`
             : ''
         }
       </section>`;
@@ -1040,7 +1064,8 @@ function viewPay(v) {
             })
             .join('')}</ul>`
         : `<div class="empty">Выплат ещё не было</div>`
-    }</section>`;
+    }</section>` +
+    transfersCard(S.transfers);
 
   $$('[data-toggle]', v).forEach((b) => (b.onclick = () => ((S.openDetails[b.dataset.toggle] = !S.openDetails[b.dataset.toggle]), renderApp())));
   $$('[data-addfor]', v).forEach((b) => (b.onclick = () => openTaskPicker(b.dataset.addfor)));
@@ -1049,20 +1074,27 @@ function viewPay(v) {
       (b.onclick = async () => {
         const k = member(b.dataset.payout);
         const o = owedOf(k.id);
-        const what = [o.e.length ? `${tasksWord(o.e.length)} (${money(o.chores)})` : '', o.r.length ? `${refundsWord(o.r.length)} расходов (${money(o.refund)})` : '']
+        const what = [
+          o.e.length ? `${tasksWord(o.e.length)} (${money(o.chores)})` : '',
+          o.r.length ? `${refundsWord(o.r.length)} расходов (${money(o.refund)})` : '',
+          o.tr.length ? `переводы (${signed(o.net)})` : '',
+        ]
           .filter(Boolean)
-          .join(' и ');
+          .join(', ');
+        const debt = o.total < 0;
         const ok = await confirmSheet({
-          title: `Выплатить ${money(o.total)}?`,
-          text: `${h(k.name)} получает деньги за ${what}. Сумма обнулится, записи уйдут в историю выплат. Если ошиблись — выплату можно отменить.`,
-          ok: 'Да, выплачено',
+          title: debt ? `${k.name} отдаёт ${money(-o.total)}?` : `Выплатить ${money(o.total)}?`,
+          text: debt
+            ? `${h(k.name)}: баланс в минусе (${what}). Подтвердите, что долг возвращён — баланс обнулится. Если ошиблись — это можно отменить.`
+            : `${h(k.name)} получает деньги за ${what}. Сумма обнулится, записи уйдут в историю выплат. Если ошиблись — выплату можно отменить.`,
+          ok: debt ? 'Да, получено' : 'Да, выплачено',
         });
         if (!ok) return;
         try {
           await api('POST', '/api/payouts', { memberId: k.id });
           S.openDetails[k.id] = false;
           await refresh();
-          toast(`💸 ${k.name}: выплачено ${money(o.total)}`);
+          toast(o.total < 0 ? `💸 ${k.name} вернул(а) ${money(-o.total)}` : `💸 ${k.name}: выплачено ${money(o.total)}`);
           confetti(50);
         } catch (err) {
           toast(err.message, true);
@@ -1092,6 +1124,7 @@ function viewPay(v) {
   bindDeletes(v);
   bindPayView(v);
   bindExpenseActions(v);
+  bindTransfers(v);
 }
 
 function openTaskPicker(memberId) {
@@ -1141,6 +1174,14 @@ function viewSettings(v) {
       <button class="btn primary" type="submit" style="margin-top:14px">Сохранить цены</button>
     </form>
   </section>
+  <section class="card"><div class="card-head"><h2 class="card-title">Переводы</h2></div>
+    <form id="overdraft" class="row wrap" style="gap:10px">
+      <label class="grow" style="min-width:200px"><span style="font-weight:600;font-size:14px">Допустимый минус для детей</span>
+        <span class="hint" style="display:block">Насколько ребёнок может уйти в минус, когда сам переводит деньги. Вы можете записать любой долг без ограничений.</span></label>
+      <span class="row" style="gap:6px"><input class="input small num" name="overdraft" inputmode="decimal" value="${h(S.settings.overdraft)}" aria-label="Допустимый минус, ₪"><span class="unit">₪</span>
+      <button class="btn primary" type="submit">Сохранить</button></span>
+    </form>
+  </section>
   <section class="card"><div class="card-head"><h2 class="card-title">Данные</h2></div>
     <p class="hint" style="margin-top:0">Сервер сам делает ежедневные копии. Можно также скачать всё в файл.</p>
     <a class="btn" href="/api/export" download>Скачать резервную копию</a>
@@ -1150,6 +1191,16 @@ function viewSettings(v) {
   </section>`;
 
   $('#newtask').onclick = openNewTask;
+  $('#overdraft').onsubmit = async (e) => {
+    e.preventDefault();
+    try {
+      await api('PUT', '/api/settings', { overdraft: e.target.overdraft.value.replace(',', '.') });
+      await refresh();
+      toast('Лимит минуса сохранён');
+    } catch (err) {
+      toast(err.message, true);
+    }
+  };
   $$('[data-promo]', v).forEach((b) => (b.onclick = () => openPromo(S.tasks.find((t) => t.id === b.dataset.promo))));
   $$('[data-deltask]', v).forEach(
     (b) =>
@@ -1349,7 +1400,8 @@ function viewTasks(v) {
 // ================= Расходы и возмещения =================
 function payoutWhat(p) {
   const n = (p.expenseIds || []).length;
-  return [p.count ? tasksWord(p.count) : '', n ? `${refundsWord(n)} 🧾` : ''].filter(Boolean).join(' + ');
+  const t = (p.transferIds || []).length;
+  return [p.count ? tasksWord(p.count) : '', n ? `${refundsWord(n)} 🧾` : '', t ? `переводы ${signed(p.transferAg || 0)}` : ''].filter(Boolean).join(' + ');
 }
 
 function expTitle(x) {
@@ -1626,7 +1678,7 @@ function openExpenseSheet(prefill = {}) {
         ? `<label class="thumb add">📷<span>Добавить</span><input type="file" accept="image/*" multiple data-file class="sr-only"></label>`
         : ''
     }</div></div>
-      <label class="field"><span>Комментарий для ${h(parentName())} (необязательно)</span><textarea class="input" data-note maxlength="300">${h(st.note)}</textarea></label>
+      <label class="field"><span>Комментарий (увидит ${h(parentName())}, необязательно)</span><textarea class="input" data-note maxlength="300">${h(st.note)}</textarea></label>
       <div class="total-line"><span>К возмещению</span><b class="num" data-total>${money(Math.round(total() * 100))}</b></div>
       <button class="btn primary block" data-save>Отправить на проверку</button>`;
 
@@ -1782,6 +1834,227 @@ function openReview(x) {
   openSheet(`<h2>${expIcon(x)} ${h(expTitle(x))}</h2><p class="lead">Проверьте позиции и решите, сколько возместить.</p><div class="stack" data-body></div>`, paint);
 }
 
+// ================= Переводы =================
+function transferRow(t, { me, readonly = false } = {}) {
+  const f = member(t.from);
+  const to = member(t.to);
+  const sign = me ? (t.to === me ? 1 : t.from === me ? -1 : 0) : 0;
+  const status =
+    t.status === 'pending'
+      ? '<span class="status pend">Ждёт ответа</span>'
+      : t.status === 'declined'
+      ? '<span class="status rej">Отклонён</span>'
+      : t.fromPayoutId || t.toPayoutId
+      ? '<span class="status paid">Учтён в выплате</span>'
+      : '';
+  const settled = t.fromPayoutId || t.toPayoutId;
+  const canCancel =
+    !readonly && !settled && t.status !== 'declined' && (isParent() || (t.createdBy === S.me.id && (t.status === 'pending' || t.from === S.me.id)));
+  const author = t.createdBy !== t.from && t.createdBy !== t.to ? ` · записал(а) ${h(member(t.createdBy).name)}` : '';
+  return `<li class="tr-row">
+    <div class="tr-pair"><span class="avatar sm c-${h(f.id)}">${h(f.name[0])}</span><span class="tr-arrow" aria-hidden="true">→</span><span class="avatar sm c-${h(to.id)}">${h(to.name[0])}</span></div>
+    <div class="feed-main"><div class="feed-title">${h(f.name)} → ${h(to.name)}</div>
+      <div class="feed-meta">${fmtDate(t.createdAt.slice(0, 10))}${t.note ? ` · ${h(t.note)}` : ''}${author}</div>${status ? `<div style="margin-top:4px">${status}</div>` : ''}</div>
+    <div class="feed-amt num ${t.status !== 'done' ? 'paid' : sign < 0 ? 'neg' : ''}">${sign ? signed(sign * t.amountAg) : money(t.amountAg)}</div>
+    ${canCancel ? `<button class="icon-btn" data-trdel="${h(t.id)}" aria-label="Отменить перевод" title="Отменить перевод">${I.x}</button>` : ''}
+  </li>`;
+}
+
+function transferList(list, opts = {}) {
+  return `<ul class="feed">${list.map((t) => transferRow(t, opts)).join('')}</ul>`;
+}
+
+function transfersCard(list, opts = {}) {
+  const shown = [...list].sort((a, b) => b.createdAt.localeCompare(a.createdAt)).slice(0, 30);
+  return `<section class="card"><div class="card-head"><h2 class="card-title">Переводы</h2>${
+    isViewer() ? `<span class="card-note">${shown.length}</span>` : '<button class="btn ghost" data-transfer>⇄ Новый перевод</button>'
+  }</div>
+    ${shown.length ? transferList(shown, opts) : '<div class="empty">Переводов пока не было. Договорились на словах — запишите здесь.</div>'}</section>`;
+}
+
+function transferRequestsCard() {
+  const toAnswer = S.transfers.filter((t) => t.status === 'pending' && t.from === S.me.id);
+  const mine = S.transfers.filter((t) => t.status === 'pending' && t.to === S.me.id);
+  if (!toAnswer.length && !mine.length) return '';
+  return `<section class="card tr-requests"><div class="card-head"><h2 class="card-title">⇄ Запросы на перевод</h2></div>
+    ${toAnswer
+      .map(
+        (t) => `<div class="tr-ask">${avatar(member(t.to))}<div class="grow"><b>${h(member(t.to).name)} просит ${money(t.amountAg)}</b>${
+          t.note ? `<div class="hint">«${h(t.note)}»</div>` : ''
+        }<div class="hint">${fmtDate(t.createdAt.slice(0, 10))}</div></div>
+        <div class="row" style="gap:6px"><button class="btn ghost" data-trno="${h(t.id)}">Нет</button><button class="btn primary" data-tryes="${h(t.id)}">Перевести</button></div></div>`
+      )
+      .join('')}
+    ${mine.length ? `<div class="section-label" style="margin:10px 0 0">Ты попросил(а)</div>${transferList(mine, { me: S.me.id })}` : ''}
+  </section>`;
+}
+
+function bindTransfers(v) {
+  $$('[data-transfer]', v).forEach((b) => (b.onclick = () => openTransfer(b.dataset.transfer || null)));
+  $$('[data-tryes],[data-trno]', v).forEach(
+    (b) =>
+      (b.onclick = async () => {
+        const id = b.dataset.tryes || b.dataset.trno;
+        b.disabled = true;
+        try {
+          await api('POST', `/api/transfers/${id}/answer`, { accept: !!b.dataset.tryes });
+          await refresh();
+          toast(b.dataset.tryes ? '⇄ Перевод сделан' : 'Запрос отклонён');
+        } catch (err) {
+          toast(err.message, true);
+          b.disabled = false;
+        }
+      })
+  );
+  $$('[data-trdel]', v).forEach(
+    (b) =>
+      (b.onclick = async () => {
+        const t = S.transfers.find((x) => x.id === b.dataset.trdel);
+        const ok = await confirmSheet({
+          title: 'Отменить перевод?',
+          text: `${h(member(t.from).name)} → ${h(member(t.to).name)}: ${money(t.amountAg)}. Балансы вернутся как были.`,
+          ok: 'Отменить перевод',
+          danger: true,
+        });
+        if (!ok) return;
+        try {
+          await api('DELETE', '/api/transfers/' + t.id);
+          await refresh();
+          toast('Перевод отменён');
+        } catch (err) {
+          toast(err.message, true);
+        }
+      })
+  );
+}
+
+function openTransfer(kidId) {
+  const all = players();
+  const parent = all.find((m) => m.role === 'parent');
+  const others = all.filter((m) => m.id !== S.me.id);
+  const st = isParent()
+    ? { from: parent.id, to: kidId || (kids()[0] || parent).id, amount: '', note: '' }
+    : { from: S.me.id, to: (others.find((m) => m.role === 'child') || others[0]).id, amount: '', note: '' };
+  const amountAg = () => Math.round((Number(String(st.amount).replace(',', '.')) || 0) * 100);
+  const limitAg = Math.round((Number(S.settings.overdraft) || 0) * 100);
+
+  const explain = () => {
+    const f = member(st.from);
+    const t = member(st.to);
+    const a = amountAg();
+    if (st.from === st.to) return { text: 'Выберите двух разных людей.', ok: false };
+    if (!isParent() && st.from !== S.me.id && st.to !== S.me.id)
+      return { text: 'Можно отдать из своего баланса или попросить деньги себе.', ok: false };
+    let text;
+    let warn = '';
+    if (!isParent() && st.to === S.me.id) text = `Это запрос: ${h(f.name)} получит уведомление и должен(на) подтвердить.`;
+    else if (f.role === 'parent') text = `${h(t.name)} получит эту сумму к выплате.`;
+    else if (t.role === 'parent') text = `${h(f.name)} отдаёт эту сумму из своего баланса${isParent() ? '. Можно уйти в минус — тогда это долг' : ''}.`;
+    else text = `${h(f.name)} → ${h(t.name)}: деньги перейдут сразу.`;
+    if (f.role === 'child' && a) {
+      const after = owedOf(f.id).total - a;
+      warn = `${h(f.name)}: баланс после перевода — <b class="num">${after < 0 ? '−' : ''}${money(Math.abs(after))}</b>`;
+      if (after < 0) warn += ' — это минус (долг)';
+      if (!isParent() && st.from === S.me.id && after < -limitAg) return { text, warn: `${warn}. Больше разрешённого минуса (${money(limitAg)}).`, ok: false, err: true };
+    }
+    return { text, warn, ok: a > 0 };
+  };
+
+  const paint = (sh) => {
+    const box = $('[data-body]', sh);
+    const ex = explain();
+    const pills = (key) =>
+      all
+        .map((m) => `<button type="button" class="pill who-pill ${st[key] === m.id ? 'on' : ''}" data-${key}="${h(m.id)}">${avatar(m, 'sm')}${h(m.name)}</button>`)
+        .join('');
+    const asking = !isParent() && st.to === S.me.id;
+    box.innerHTML = `
+      <div class="field"><span>От кого</span><div class="pills">${pills('from')}</div></div>
+      <div class="row" style="justify-content:center"><button type="button" class="btn ghost" data-swap aria-label="Поменять местами">⇅ Поменять местами</button></div>
+      <div class="field"><span>Кому</span><div class="pills">${pills('to')}</div></div>
+      <label class="field"><span>Сумма, ₪</span><input class="input num" data-amount inputmode="decimal" placeholder="например, 50" value="${h(st.amount)}"></label>
+      <label class="field"><span>За что (необязательно)</span><input class="input" data-note maxlength="200" placeholder="Например: договорились за кино" value="${h(st.note)}"></label>
+      <div class="tr-explain ${ex.err ? 'err' : ''}" data-explain>${ex.text}${ex.warn ? `<br>${ex.warn}` : ''}</div>
+      <button class="btn primary block" data-save ${ex.ok ? '' : 'disabled'}>${asking ? 'Попросить' : 'Перевести'}${amountAg() ? ' ' + money(amountAg()) : ''}</button>`;
+    $$('[data-from]', box).forEach((b) => (b.onclick = () => ((st.from = b.dataset.from), paint(sh))));
+    $$('[data-to]', box).forEach((b) => (b.onclick = () => ((st.to = b.dataset.to), paint(sh))));
+    $('[data-swap]', box).onclick = () => (([st.from, st.to] = [st.to, st.from]), paint(sh));
+    const am = $('[data-amount]', box);
+    am.oninput = () => {
+      st.amount = am.value;
+      const e2 = explain();
+      $('[data-explain]', box).innerHTML = `${e2.text}${e2.warn ? `<br>${e2.warn}` : ''}`;
+      $('[data-explain]', box).classList.toggle('err', !!e2.err);
+      const btn = $('[data-save]', box);
+      btn.disabled = !e2.ok;
+      btn.textContent = `${asking ? 'Попросить' : 'Перевести'}${amountAg() ? ' ' + money(amountAg()) : ''}`;
+    };
+    $('[data-note]', box).oninput = (e) => (st.note = e.target.value);
+    $('[data-save]', box).onclick = async (e) => {
+      e.target.disabled = true;
+      try {
+        const r = await api('POST', '/api/transfers', { from: st.from, to: st.to, amount: st.amount, note: st.note });
+        closeSheet();
+        toast(r.transfer.status === 'pending' ? `⇄ Запрос отправлен ${member(st.from).name}` : `⇄ ${member(st.from).name} → ${member(st.to).name}: ${money(amountAg())}`);
+        await refresh();
+      } catch (err) {
+        toast(err.message, true);
+        e.target.disabled = false;
+      }
+    };
+  };
+  openSheet(
+    `<h2>⇄ Перевод</h2><p class="lead">Если дома договорились на словах — переведите сумму с одного баланса на другой.</p><div class="stack" data-body></div>`,
+    paint
+  );
+}
+
+// ================= Что нового =================
+const RELEASES = [
+  {
+    v: 4,
+    items: {
+      all: ['⇄ <b>Переводы.</b> Деньги можно передать с одного баланса на другой в любую сторону — например, если дома договорились на словах.'],
+      child: [
+        'Отдать из своего баланса сестре, брату или папе можно сразу, а попросить — с подтверждением того, кто платит. Кнопка «⇄ Перевод» на главной.',
+        'Баланс может уйти в небольшой минус — тогда это долг папе, он закроется при следующей выплате.',
+      ],
+      parent: [
+        'Вы записываете любой перевод сразу, в том числе «Дима должен папе 50 ₪». Кнопка «⇄ Перевод» на главной и в «Выплатах».',
+        'Если баланс ребёнка в минусе, кнопка выплаты становится «Получено — обнулить». Допустимый минус для детей — в «Настройках».',
+      ],
+      viewer: ['Все переводы видны в разделе «Выплаты».'],
+      tail: ['Текст стал контрастнее, кнопки — крупнее, всё удобно и с клавиатуры.'],
+    },
+  },
+];
+const LATEST = RELEASES[RELEASES.length - 1].v;
+
+function newsCard() {
+  const seen = Math.max(S.me.seenVersion || 0, LATEST - 1);
+  const fresh = RELEASES.filter((r) => r.v > seen);
+  if (!fresh.length) return '';
+  const role = isParent() ? 'parent' : isViewer() ? 'viewer' : 'child';
+  const items = fresh.flatMap((r) => [...(r.items.all || []), ...(r.items[role] || []), ...(r.items.tail || [])]);
+  return `<section class="card news" aria-labelledby="news-title">
+    <div class="card-head"><h2 class="card-title" id="news-title">✨ Что нового</h2></div>
+    <ul class="news-list">${items.map((x) => `<li>${x}</li>`).join('')}</ul>
+    <button class="btn primary" data-news-ok>Понятно</button>
+  </section>`;
+}
+
+function bindNews(v) {
+  const b = $('[data-news-ok]', v);
+  if (!b) return;
+  b.onclick = async () => {
+    S.me.seenVersion = LATEST;
+    const card = b.closest('.news');
+    card.classList.add('leaving');
+    setTimeout(() => card.remove(), 220);
+    api('PUT', '/api/me/seen', { version: LATEST }).catch(() => {});
+  };
+}
+
 // ================= Мелкие радости =================
 function daypart() {
   const hr = new Date().getHours();
@@ -1859,6 +2132,15 @@ function startEvents() {
       toast(`💸 Выплата: ${money(data.amountAg)}!`);
       confetti(60);
     }
+    const nm = (id) => member(id).name;
+    if (data.kind === 'transfer') {
+      if (data.status === 'pending' && data.from === S.me.id) toast(`⇄ ${nm(data.to)} просит ${money(data.amountAg)} — ответь на главной`);
+      else if (data.status === 'done' && data.to === S.me.id) toast(`⇄ +${money(data.amountAg)} от ${nm(data.from)}`);
+      else if (data.status === 'done' && data.from === S.me.id) toast(`⇄ ${who} записал(а) перевод ${nm(data.from)} → ${nm(data.to)}: ${money(data.amountAg)}`);
+      else if (data.status === 'done' && !isChild()) toast(`⇄ ${nm(data.from)} → ${nm(data.to)}: ${money(data.amountAg)}`);
+    }
+    if (data.kind === 'transfer-answer' && data.to === S.me.id)
+      toast(data.status === 'done' ? `✅ ${nm(data.from)} подтвердил(а) перевод ${money(data.amountAg)}` : `${nm(data.from)} отклонил(а) запрос на ${money(data.amountAg)}`, data.status !== 'done');
     if (data.kind === 'expense' && !isChild()) toast(`🧾 ${who}: запрос на возмещение ${money(data.amountAg)}`);
     if (data.kind === 'expense-decided' && data.memberId === S.me.id) {
       if (data.status === 'approved') {

@@ -63,6 +63,8 @@ function freshDb() {
     tasks: DEFAULT_TASKS.map((t) => ({ active: true, weekly: false, noteRequired: false, parentOnly: false, ...t })),
     entries: [],
     expenses: [],
+    transfers: [],
+    settings: { overdraft: 300 },
     payouts: [],
     sessions: {},
   };
@@ -80,6 +82,8 @@ function loadDb() {
     }
     db.sessions ||= {};
     db.expenses ||= [];
+    db.transfers ||= [];
+    db.settings ||= { overdraft: 300 };
     // Миграция: добавляем новых участников (например, маму) на свои места
     DEFAULT_MEMBERS.forEach((m, i) => {
       if (!db.members.find((x) => x.id === m.id)) db.members.splice(i, 0, { ...m });
@@ -107,6 +111,8 @@ function syncDb() {
       db = JSON.parse(fs.readFileSync(DB_FILE, 'utf8'));
       db.sessions ||= {};
       db.expenses ||= [];
+      db.transfers ||= [];
+      db.settings ||= { overdraft: 300 };
       dbMtime = m;
     }
   } catch (e) {
@@ -287,15 +293,43 @@ function loginFailed(key) {
 }
 
 // ---------- API ----------
+// Сколько семья должна ребёнку прямо сейчас (может быть отрицательным — тогда ребёнок должен папе)
+function owedAg(kidId) {
+  let t = 0;
+  for (const e of db.entries) if (e.memberId === kidId && !e.payoutId) t += e.amountAg;
+  for (const x of db.expenses) if (x.memberId === kidId && x.status === 'approved' && !x.payoutId) t += x.approvedAg;
+  for (const tr of db.transfers) {
+    if (tr.status !== 'done') continue;
+    if (tr.to === kidId && !tr.toPayoutId) t += tr.amountAg;
+    if (tr.from === kidId && !tr.fromPayoutId) t -= tr.amountAg;
+  }
+  return t;
+}
+
+// Ребёнок может уйти в минус не больше лимита, который задаёт глава семьи
+function overdraftError(fromId, amountAg) {
+  const from = db.members.find((m) => m.id === fromId);
+  if (!from || from.role !== 'child') return null;
+  const limitAg = Math.round((Number(db.settings.overdraft) || 0) * 100);
+  const after = owedAg(fromId) - amountAg;
+  if (after < -limitAg) {
+    const can = Math.max(0, owedAg(fromId) + limitAg);
+    return `${from.name}: на балансе не хватает — в минус можно уйти не больше чем на ${limitAg / 100} ₪. Сейчас можно перевести до ${(can / 100).toLocaleString('ru-RU')} ₪`;
+  }
+  return null;
+}
+
 function statePayload(me) {
   cleanupPromos();
   return {
-    me: publicMember(me),
+    me: { ...publicMember(me), seenVersion: me.seenVersion || 0 },
     today: todayStr(),
     members: db.members.map(publicMember),
     tasks: db.tasks,
     entries: db.entries,
     expenses: db.expenses,
+    transfers: db.transfers,
+    settings: db.settings,
     payouts: db.payouts,
   };
 }
@@ -664,6 +698,97 @@ async function api(req, res, url) {
     });
   }
 
+  // ---------- Переводы между участниками ----------
+  if (route === 'POST /api/transfers') {
+    if (me.role === 'viewer') return fail(res, 403, 'Наблюдатель не делает переводы');
+    const b = await readBody(req);
+    const players = db.members.filter((x) => x.role !== 'viewer');
+    const from = players.find((x) => x.id === b.from);
+    const to = players.find((x) => x.id === b.to);
+    if (!from || !to) return fail(res, 400, 'Выберите, от кого и кому');
+    if (from.id === to.id) return fail(res, 400, 'Нельзя перевести самому себе');
+    const amount = parsePrice(b.amount);
+    if (!amount) return fail(res, 400, 'Укажите сумму');
+    const amountAg = Math.round(amount * 100);
+    let status;
+    if (isParent || from.id === me.id) status = 'done';
+    else if (to.id === me.id) status = 'pending';
+    else return fail(res, 403, 'Можно отдать из своего баланса или попросить себе');
+    // Лимит минуса проверяем, когда ребёнок сам отдаёт; папа может записать любой долг
+    if (status === 'done' && !isParent) {
+      const err = overdraftError(from.id, amountAg);
+      if (err) return fail(res, 400, err);
+    }
+    const t = {
+      id: id(),
+      from: from.id,
+      to: to.id,
+      amountAg,
+      note: String(b.note || '').trim().slice(0, 200),
+      status,
+      createdBy: me.id,
+      createdAt: new Date().toISOString(),
+      answeredAt: status === 'done' ? new Date().toISOString() : null,
+      fromPayoutId: null,
+      toPayoutId: null,
+    };
+    db.transfers.push(t);
+    saveDb();
+    broadcast({ kind: 'transfer', by: me.id, from: t.from, to: t.to, amountAg, status });
+    return send(res, 200, { ok: true, transfer: t });
+  }
+
+  if ((m = url.pathname.match(/^\/api\/transfers\/([a-f0-9]+)(\/answer)?$/))) {
+    const t = db.transfers.find((x) => x.id === m[1]);
+    if (!t) return fail(res, 404, 'Перевод не найден');
+    if (req.method === 'POST' && m[2]) {
+      if (t.status !== 'pending') return fail(res, 409, 'На этот запрос уже ответили');
+      if (t.from !== me.id && !isParent) return fail(res, 403, 'Ответить может тот, с чьего баланса уходят деньги');
+      const b = await readBody(req);
+      if (b.accept) {
+        const err = t.from === me.id ? overdraftError(t.from, t.amountAg) : null;
+        if (err) return fail(res, 400, err);
+        t.status = 'done';
+      } else t.status = 'declined';
+      t.answeredAt = new Date().toISOString();
+      t.answeredBy = me.id;
+      saveDb();
+      broadcast({ kind: 'transfer-answer', by: me.id, from: t.from, to: t.to, amountAg: t.amountAg, status: t.status });
+      return send(res, 200, { ok: true });
+    }
+    if (req.method === 'DELETE' && !m[2]) {
+      if (t.fromPayoutId || t.toPayoutId) return fail(res, 409, 'Перевод уже учтён в выплате — сначала отмените выплату');
+      const own = t.createdBy === me.id && (t.status === 'pending' || t.from === me.id);
+      if (!isParent && !own) return fail(res, 403, 'Отменить может автор перевода или глава семьи');
+      db.transfers.splice(db.transfers.indexOf(t), 1);
+      saveDb();
+      broadcast({ kind: 'transfer-deleted', by: me.id, from: t.from, to: t.to });
+      return send(res, 200, { ok: true });
+    }
+    return fail(res, 405, 'method not allowed');
+  }
+
+  if (route === 'PUT /api/settings') {
+    if (!isParent) return fail(res, 403, 'Только для родителя');
+    const b = await readBody(req);
+    const od = parsePrice(b.overdraft);
+    if (od === null) return fail(res, 400, 'Лимит минуса — от 0 до 10 000 ₪');
+    db.settings.overdraft = od;
+    saveDb();
+    broadcast({ kind: 'settings', by: me.id });
+    return send(res, 200, { ok: true });
+  }
+
+  if (route === 'PUT /api/me/seen') {
+    const b = await readBody(req);
+    const v = Math.round(Number(b.version) || 0);
+    if (v > (me.seenVersion || 0)) {
+      me.seenVersion = v;
+      saveDb();
+    }
+    return send(res, 200, { ok: true });
+  }
+
   if (route === 'POST /api/payouts') {
     if (!isParent) return fail(res, 403, 'Только для родителя');
     const b = await readBody(req);
@@ -671,20 +796,27 @@ async function api(req, res, url) {
     if (!child) return fail(res, 400, 'Неизвестный участник');
     const unpaid = db.entries.filter((e) => e.memberId === child.id && !e.payoutId);
     const refunds = db.expenses.filter((x) => x.memberId === child.id && x.status === 'approved' && !x.payoutId);
-    if (!unpaid.length && !refunds.length) return fail(res, 400, 'Нечего выплачивать');
+    const tIn = db.transfers.filter((t) => t.status === 'done' && t.to === child.id && !t.toPayoutId);
+    const tOut = db.transfers.filter((t) => t.status === 'done' && t.from === child.id && !t.fromPayoutId);
+    if (!unpaid.length && !refunds.length && !tIn.length && !tOut.length) return fail(res, 400, 'Нечего выплачивать');
+    const transferAg = tIn.reduce((s, t) => s + t.amountAg, 0) - tOut.reduce((s, t) => s + t.amountAg, 0);
     const payout = {
       id: id(),
       memberId: child.id,
-      amountAg: unpaid.reduce((s, e) => s + e.amountAg, 0) + refunds.reduce((s, x) => s + x.approvedAg, 0),
+      amountAg: unpaid.reduce((s, e) => s + e.amountAg, 0) + refunds.reduce((s, x) => s + x.approvedAg, 0) + transferAg,
       count: unpaid.length,
       entryIds: unpaid.map((e) => e.id),
       expenseIds: refunds.map((x) => x.id),
       refundAg: refunds.reduce((s, x) => s + x.approvedAg, 0),
+      transferIds: [...tIn, ...tOut].map((t) => t.id),
+      transferAg,
       createdAt: new Date().toISOString(),
       note: String(b.note || '').trim().slice(0, 200),
     };
     for (const e of unpaid) e.payoutId = payout.id;
     for (const x of refunds) x.payoutId = payout.id;
+    for (const t of tIn) t.toPayoutId = payout.id;
+    for (const t of tOut) t.fromPayoutId = payout.id;
     db.payouts.push(payout);
     saveDb();
     broadcast({ kind: 'payout', by: me.id, memberId: child.id, amountAg: payout.amountAg });
@@ -698,6 +830,10 @@ async function api(req, res, url) {
     const p = db.payouts[idx];
     for (const e of db.entries) if (e.payoutId === p.id) e.payoutId = null;
     for (const x of db.expenses) if (x.payoutId === p.id) x.payoutId = null;
+    for (const t of db.transfers) {
+      if (t.toPayoutId === p.id) t.toPayoutId = null;
+      if (t.fromPayoutId === p.id) t.fromPayoutId = null;
+    }
     db.payouts.splice(idx, 1);
     saveDb();
     broadcast({ kind: 'payout-undone', by: me.id, memberId: p.memberId });

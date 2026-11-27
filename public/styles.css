@@ -529,3 +529,24 @@ html { caret-color: var(--accent); scrollbar-color: color-mix(in srgb, var(--mut
 .boot .brand { margin: 0; animation: breathe 1.6s ease-in-out infinite; }
 @keyframes breathe { 50% { transform: scale(0.94); opacity: 0.75; } }
 .task.locked { border-color: var(--line); }
+
+/* ---------- Переводы ---------- */
+.neg { color: var(--danger); }
+.hero.in-debt .hero-num { color: var(--danger); }
+.tr-row .tr-pair { display: flex; align-items: center; gap: 2px; flex: none; }
+.tr-arrow { color: var(--muted); font-size: 13px; }
+.tr-ask { display: flex; align-items: center; gap: 12px; padding: 10px 0; border-bottom: 1px solid var(--line); flex-wrap: wrap; }
+.tr-ask:last-of-type { border-bottom: none; }
+.tr-ask .grow { min-width: 150px; }
+.tr-requests { background: linear-gradient(160deg, color-mix(in srgb, var(--gold) 14%, var(--surface)), var(--surface) 65%); }
+.tr-explain { font-size: 13.5px; color: var(--ink-2); background: var(--surface-2); border-radius: var(--r-md); padding: 10px 14px; line-height: 1.5; }
+.tr-explain.err { background: var(--danger-soft); color: var(--danger); }
+.who-pill { display: inline-flex; align-items: center; gap: 6px; padding-left: 5px; }
+.who-pill .avatar.sm { width: 26px; height: 26px; }
+.pill.on.who-pill .avatar { border-color: transparent; }
+
+/* ---------- Что нового ---------- */
+.news { background: linear-gradient(160deg, var(--accent-soft), var(--surface) 70%); transition: opacity .2s, transform .2s; }
+.news.leaving { opacity: 0; transform: translateY(-6px); }
+.news-list { margin: 0 0 14px; padding-left: 18px; display: grid; gap: 8px; font-size: 14px; color: var(--ink-2); }
+.news-list b { color: var(--ink); }
